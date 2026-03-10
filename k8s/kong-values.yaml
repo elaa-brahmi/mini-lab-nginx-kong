@@ -7,7 +7,7 @@ env:
   log_level: info
   plugins: bundled
   anonymous_reports: "off"
-  declarative_config: /kong/declarative/kong.yaml
+  declarative_config: /kong_dbless/kong.yaml
 
 proxy:
   enabled: true
