@@ -14,15 +14,22 @@ data:
           - name: health-route
             paths: ["/health"]
             methods: ["GET"]
+            strip_path: false
           - name: products-route
             paths: ["/products"]
             methods: ["GET"]
+            strip_path: false
           - name: orders-route
             paths: ["/orders"]
             methods: ["POST"]
+            strip_path: false
 
     consumers:
       - username: test-user
+        jwt_secrets:
+          - algorithm: HS256
+            key: test-user-key
+            secret: test-user-secret-12345
 
     plugins:
       - name: prometheus
