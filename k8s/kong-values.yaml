@@ -1,0 +1,44 @@
+image:
+  repository: kong
+  tag: "3.6"
+
+env:
+  database: "off"
+  log_level: info
+  plugins: bundled
+  anonymous_reports: "off"
+  declarative_config: /kong/declarative/kong.yaml
+
+proxy:
+  enabled: true
+  type: NodePort
+  http:
+    enabled: true
+    servicePort: 80
+    containerPort: 8000
+    nodePort: 30090
+
+admin:
+  enabled: true
+  type: ClusterIP
+  http:
+    enabled: true
+    servicePort: 8001
+    containerPort: 8001
+
+manager:
+  enabled: false
+
+ingressController:
+  enabled: false
+
+dblessConfig:
+  configMap: kong-config
+
+resources:
+  requests:
+    cpu: "200m"
+    memory: "256Mi"
+  limits:
+    cpu: "500m"
+    memory: "512Mi"

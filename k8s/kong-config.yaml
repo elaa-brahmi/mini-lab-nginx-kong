@@ -1,0 +1,47 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kong-config
+  namespace: kong
+data:
+  kong.yaml: |
+    _format_version: "3.0"
+
+    services:
+      - name: mini-api
+        url: http://mini-api.mini-app-nginx-kong.svc.cluster.local:80
+        routes:
+          - name: health-route
+            paths: ["/health"]
+            methods: ["GET"]
+          - name: products-route
+            paths: ["/products"]
+            methods: ["GET"]
+          - name: orders-route
+            paths: ["/orders"]
+            methods: ["POST"]
+
+    consumers:
+      - username: test-user
+
+    plugins:
+      - name: prometheus
+
+      - name: rate-limiting
+        route: products-route
+        config:
+          minute: 30
+          policy: local
+
+      - name: rate-limiting
+        route: orders-route
+        config:
+          minute: 10
+          policy: local
+
+      - name: jwt
+        route: orders-route
+        config:
+          key_claim_name: iss
+          claims_to_verify:
+            - exp
