@@ -10,26 +10,39 @@ data:
       upstream kong_gateway {
         server kong-kong-proxy.kong.svc.cluster.local:80;
       }
-
       server {
         listen 80;
+        return 301 https://$host$request_uri;
+      }
+
+      server {
+        listen 443 ssl;
+
+        ssl_certificate     /etc/nginx/certs/tls.crt;
+        ssl_certificate_key /etc/nginx/certs/tls.key;
+
+        ssl_protocols       TLSv1.2 TLSv1.3;
+        ssl_ciphers         HIGH:!aNULL:!MD5;
 
         location /health {
           proxy_pass http://kong_gateway;
           proxy_set_header X-Real-IP $remote_addr;
           proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+          proxy_set_header X-Forwarded-Proto https;
         }
 
         location /products {
           proxy_pass http://kong_gateway;
           proxy_set_header X-Real-IP $remote_addr;
           proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+          proxy_set_header X-Forwarded-Proto https;
         }
 
         location /orders {
           proxy_pass http://kong_gateway;
           proxy_set_header X-Real-IP $remote_addr;
           proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+          proxy_set_header X-Forwarded-Proto https;
         }
       }
     }
@@ -55,14 +68,22 @@ spec:
           image: nginx:1.25-alpine
           ports:
             - containerPort: 80
+            - containerPort: 443
           volumeMounts:
             - name: config
               mountPath: /etc/nginx/nginx.conf
               subPath: nginx.conf
+            - name: tls
+              mountPath: /etc/nginx/certs
+              readOnly: true
+          command: ["nginx", "-g", "daemon off;", "-c", "/etc/nginx/nginx.conf"]
       volumes:
         - name: config
           configMap:
             name: nginx-config
+        - name: tls
+          secret:
+            secretName: nginx-tls
 ---
 apiVersion: v1
 kind: Service
@@ -74,6 +95,11 @@ spec:
   selector:
     app: nginx-gateway
   ports:
-    - port: 80
+    - name: http
+      port: 80
       targetPort: 80
       nodePort: 30080
+    - name: https
+      port: 443
+      targetPort: 443
+      nodePort: 30443
