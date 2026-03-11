@@ -1,17 +1,18 @@
 # gateway-shift
 
-> A hands-on lab documenting the migration from NGINX to Kong API Gateway on Kubernetes, implementing JWT authentication, rate limiting, and observability — mirroring a production AWS EKS architecture at local scale.
+> A hands-on lab documenting the migration from NGINX to Kong API Gateway on Kubernetes, implementing JWT authentication, rate limiting, observability, and SSL/TLS termination — mirroring a production AWS EKS architecture at local scale.
 
 ---
 
 ## What This Lab Covers
 
-This project walks through four phases:
+This project walks through five phases:
 
 - **Phase 1** — Deploy a Node.js REST API behind NGINX as a reverse proxy on Kubernetes
 - **Phase 2** — Migrate from NGINX to Kong API Gateway, adding JWT authentication and rate limiting
 - **Phase 3** — Add Prometheus + Grafana observability with the official Kong dashboard
 - **Phase 4** — Two-tier gateway: NGINX as edge proxy in front of Kong
+- **Phase 5** — SSL/TLS termination at NGINX with self-signed certificate and HTTP → HTTPS redirect
 
 Every concept practiced here maps directly to a production AWS EKS deployment with Kong, ALB, ACM, and ElastiCache.
 
@@ -67,16 +68,33 @@ mini-api (Node.js — untouched throughout all phases)
 Prometheus → Grafana
 ```
 
+### Phase 5 — SSL/TLS termination
+```
+Browser / curl (HTTPS)
+      │
+      ▼
+NGINX :443 (SSL termination — decrypts TLS here)
+      │  plain HTTP internally
+      │  X-Forwarded-Proto: https
+      ▼
+Kong (JWT auth, rate limiting, plugins)
+      │
+      ▼
+mini-api
+
+HTTP :80 → 301 redirect → HTTPS :443
+```
+
 ---
 
-## Why Two Tiers? (Phase 4)
+## Why Two Tiers? (Phase 4 & 5)
 
 | Layer | Role | Responsibility |
 |---|---|---|
-| **NGINX** | Edge proxy | Handles raw connections, forwards X-Real-IP, acts as stable entry point |
+| **NGINX** | Edge proxy | SSL termination, HTTP→HTTPS redirect, connection handling, X-Real-IP forwarding |
 | **Kong** | API Gateway | JWT validation, rate limiting, consumer identity, plugin enforcement |
 
-This mirrors how AWS ALB + Kong work together in production — ALB handles SSL termination and raw traffic, Kong handles API intelligence. Neither layer knows the other's job. Clean separation of concerns.
+This mirrors how AWS ALB + Kong work together in production — ALB handles SSL termination and raw traffic, Kong handles API intelligence. Clean separation of concerns.
 
 ---
 
@@ -92,11 +110,17 @@ gateway-shift/
     ├── 02-nginx.yaml             ← NGINX ConfigMap + Deployment + NodePort
     │                               Phase 1: proxies to mini-api
     │                               Phase 4: proxies to Kong
+    │                               Phase 5: adds SSL/TLS termination
+    ├── certs/
+    │   ├── nginx.crt             ← Self-signed certificate (not committed to git)
+    │   └── nginx.key             ← Private key (not committed to git)
     ├── kong-config.yaml          ← Kong declarative config (routes, plugins, consumers)
     ├── kong-values.yaml          ← Helm values for Kong installation
     ├── kong-metrics-service.yaml ← Exposes Kong metrics port 8100
     └── kong-servicemonitor.yaml  ← Tells Prometheus to scrape Kong
 ```
+
+> ⚠️ Add `k8s/certs/` to `.gitignore` — never commit private keys to version control.
 
 ---
 
@@ -117,6 +141,7 @@ gateway-shift/
 - [kubectl](https://kubernetes.io/docs/tasks/tools/)
 - [Helm](https://helm.sh/docs/intro/install/) v3+
 - [Docker Desktop](https://www.docker.com/products/docker-desktop/)
+- [OpenSSL](https://www.openssl.org/) (for Phase 5)
 
 ---
 
@@ -283,7 +308,7 @@ minikube service nginx-gateway -n mini-app-nginx-kong --url
 # Health — NGINX → Kong → mini-api
 Invoke-WebRequest -Uri http://127.0.0.1:<PORT>/health -UseBasicParsing | Select-Object -ExpandProperty Content
 
-# Orders without token — NGINX → Kong → 401 (Kong blocks it)
+# Orders without token — NGINX → Kong → 401
 Invoke-WebRequest -Uri http://127.0.0.1:<PORT>/orders -Method POST -ContentType "application/json" -Body '{"productId": 1, "quantity": 2}' -UseBasicParsing | Select-Object -ExpandProperty Content
 
 # Orders with token — NGINX → Kong → mini-api → 201
@@ -292,18 +317,66 @@ Invoke-WebRequest -Uri http://127.0.0.1:<PORT>/orders -Method POST -ContentType 
 
 ---
 
-## NGINX vs Kong Comparison
+## Phase 5 — SSL/TLS Termination
 
-| Feature | Phase 1 NGINX | Phase 2 Kong | Phase 4 Two-Tier |
-|---------|--------------|--------------|-----------------|
-| Reverse proxy | ✅ | ✅ | ✅ Both layers |
-| Rate limiting | ⚠️ Basic IP only | ✅ Per-consumer, per-route | ✅ Kong handles it |
-| JWT Authentication | ❌ | ✅ | ✅ Kong handles it |
-| Consumer identity | ❌ Always anonymous | ✅ Injected per request | ✅ Injected per request |
-| Metrics/Observability | ❌ Access logs only | ✅ Prometheus + Grafana | ✅ Prometheus + Grafana |
-| Edge connection handling | ✅ | ❌ | ✅ NGINX handles it |
-| Config changes | ❌ Requires pod restart | ✅ Dynamic via Admin API | ✅ Dynamic via Admin API |
-| Plugin ecosystem | ❌ | ✅ 60+ plugins | ✅ 60+ plugins |
+### 1. Generate self-signed certificate
+```powershell
+mkdir k8s\certs
+
+openssl req -x509 -nodes -days 365 -newkey rsa:2048 `
+  -keyout k8s\certs\nginx.key `
+  -out k8s\certs\nginx.crt `
+  -subj "/CN=mini-api.local/O=gateway-shift/C=TN"
+```
+
+### 2. Create Kubernetes TLS secret
+```powershell
+kubectl create secret tls nginx-tls `
+  --cert=k8s\certs\nginx.crt `
+  --key=k8s\certs\nginx.key `
+  -n mini-app-nginx-kong
+```
+
+### 3. Apply updated NGINX config
+```powershell
+kubectl apply -f k8s/02-nginx.yaml
+kubectl rollout restart deployment/nginx-gateway -n mini-app-nginx-kong
+```
+
+### 4. Access and test
+```powershell
+minikube service nginx-gateway -n mini-app-nginx-kong --url
+# First URL = HTTP (port 30080)
+# Second URL = HTTPS (port 30443)
+```
+```powershell
+# HTTP → HTTPS redirect (expect 301)
+Invoke-WebRequest -Uri http://127.0.0.1:<HTTP_PORT>/health -UseBasicParsing -MaximumRedirection 0
+
+# HTTPS health check
+curl.exe -k https://127.0.0.1:<HTTPS_PORT>/health
+
+# HTTPS orders without token (expect 401)
+curl.exe -k -X POST https://127.0.0.1:<HTTPS_PORT>/orders -H "Content-Type: application/json" -d "{`"productId`": 1, `"quantity`": 2}"
+
+# HTTPS orders with JWT (expect 201)
+curl.exe -k -X POST https://127.0.0.1:<HTTPS_PORT>/orders -H "Content-Type: application/json" -H "Authorization: Bearer $JWT" -d "{`"productId`": 1, `"quantity`": 2}"
+```
+
+---
+
+## Feature Comparison Across Phases
+
+| Feature | Ph1 NGINX | Ph2 Kong | Ph3 | Ph4 Two-Tier | Ph5 SSL |
+|---------|-----------|----------|-----|--------------|---------|
+| Reverse proxy | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Rate limiting | ⚠️ IP only | ✅ Per-consumer | ✅ | ✅ | ✅ |
+| JWT Authentication | ❌ | ✅ | ✅ | ✅ | ✅ |
+| Consumer identity | ❌ | ✅ | ✅ | ✅ | ✅ |
+| Metrics/Observability | ❌ | ✅ | ✅ | ✅ | ✅ |
+| Edge connection handling | ✅ | ❌ | ❌ | ✅ | ✅ |
+| SSL/TLS termination | ❌ | ❌ | ❌ | ❌ | ✅ |
+| HTTP → HTTPS redirect | ❌ | ❌ | ❌ | ❌ | ✅ |
 
 ---
 
@@ -312,7 +385,8 @@ Invoke-WebRequest -Uri http://127.0.0.1:<PORT>/orders -Method POST -ContentType 
 | This Lab | AWS Production |
 |----------|---------------|
 | minikube | Amazon EKS |
-| NGINX (Phase 4) | AWS ALB — SSL termination, DDoS mitigation |
+| NGINX (Phase 4 & 5) | AWS ALB — SSL termination, DDoS mitigation |
+| Self-signed certificate | AWS ACM — free, auto-renewing certificates |
 | minikube service tunnel | AWS ALB + ACM certificate |
 | Kong DB-less mode | Kong Hybrid mode (CP + DP) |
 | kubectl port-forward Admin API | VPN → bastion → port-forward |
@@ -320,3 +394,4 @@ Invoke-WebRequest -Uri http://127.0.0.1:<PORT>/orders -Method POST -ContentType 
 | Rate limiting `policy: local` | Rate limiting `policy: redis` + ElastiCache |
 | kong-servicemonitor.yaml | Same — kube-prometheus-stack on EKS |
 | Grafana NodePort | Grafana behind internal ALB |
+| `k8s/certs/` (local files) | ACM — no files, AWS manages everything |
