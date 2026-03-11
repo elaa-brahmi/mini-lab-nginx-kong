@@ -6,10 +6,12 @@
 
 ## What This Lab Covers
 
-This project walks through two phases:
+This project walks through four phases:
 
 - **Phase 1** — Deploy a Node.js REST API behind NGINX as a reverse proxy on Kubernetes
-- **Phase 2** — Migrate from NGINX to Kong API Gateway, adding JWT authentication, rate limiting, and Prometheus/Grafana metrics
+- **Phase 2** — Migrate from NGINX to Kong API Gateway, adding JWT authentication and rate limiting
+- **Phase 3** — Add Prometheus + Grafana observability with the official Kong dashboard
+- **Phase 4** — Two-tier gateway: NGINX as edge proxy in front of Kong
 
 Every concept practiced here maps directly to a production AWS EKS deployment with Kong, ALB, ACM, and ElastiCache.
 
@@ -17,7 +19,7 @@ Every concept practiced here maps directly to a production AWS EKS deployment wi
 
 ## Architecture
 
-### Phase 1 — NGINX
+### Phase 1 — NGINX only
 ```
 Browser / curl
       │
@@ -28,7 +30,7 @@ NGINX (reverse proxy, basic rate limiting)
 mini-api (Node.js — /health, /products, /orders)
 ```
 
-### Phase 2 — Kong
+### Phase 2 — Kong only
 ```
 Browser / curl
       │
@@ -41,11 +43,40 @@ Kong Gateway (JWT auth, rate limiting, metrics)
       │
       ▼
 mini-api (same app, zero changes)
-      
+
       ↕
-      
+
 Prometheus → Grafana (Kong official dashboard)
 ```
+
+### Phase 4 — Two-tier: NGINX + Kong
+```
+Browser / curl
+      │
+      ▼
+NGINX (edge proxy — connection handling, header forwarding)
+      │
+      ▼
+Kong Gateway (JWT auth, rate limiting, routing, plugins)
+      │
+      ▼
+mini-api (Node.js — untouched throughout all phases)
+
+      ↕
+
+Prometheus → Grafana
+```
+
+---
+
+## Why Two Tiers? (Phase 4)
+
+| Layer | Role | Responsibility |
+|---|---|---|
+| **NGINX** | Edge proxy | Handles raw connections, forwards X-Real-IP, acts as stable entry point |
+| **Kong** | API Gateway | JWT validation, rate limiting, consumer identity, plugin enforcement |
+
+This mirrors how AWS ALB + Kong work together in production — ALB handles SSL termination and raw traffic, Kong handles API intelligence. Neither layer knows the other's job. Clean separation of concerns.
 
 ---
 
@@ -53,12 +84,14 @@ Prometheus → Grafana (Kong official dashboard)
 ```
 gateway-shift/
 ├── app/
-│   ├── index.js          ← Node.js Express API (3 endpoints)
+│   ├── index.js                  ← Node.js Express API (3 endpoints)
 │   ├── package.json
 │   └── Dockerfile
 └── k8s/
     ├── 01-app.yaml               ← mini-api Deployment + ClusterIP Service
     ├── 02-nginx.yaml             ← NGINX ConfigMap + Deployment + NodePort
+    │                               Phase 1: proxies to mini-api
+    │                               Phase 4: proxies to Kong
     ├── kong-config.yaml          ← Kong declarative config (routes, plugins, consumers)
     ├── kong-values.yaml          ← Helm values for Kong installation
     ├── kong-metrics-service.yaml ← Exposes Kong metrics port 8100
@@ -74,7 +107,7 @@ gateway-shift/
 | GET | `/health` | None | Health check |
 | GET | `/products` | None | List products (rate limited: 30/min) |
 | GET | `/products/:id` | None | Get single product |
-| POST | `/orders` | JWT (Phase 2) | Create order |
+| POST | `/orders` | JWT (Phase 2+) | Create order |
 
 ---
 
@@ -117,22 +150,22 @@ minikube service nginx-gateway -n mini-app-nginx-kong --url
 ```
 ```powershell
 # Health check
-Invoke-WebRequest -Uri http://127.0.0.1:<PORT>/health | Select-Object -ExpandProperty Content
+Invoke-WebRequest -Uri http://127.0.0.1:<PORT>/health -UseBasicParsing | Select-Object -ExpandProperty Content
 
 # Products
-Invoke-WebRequest -Uri http://127.0.0.1:<PORT>/products | Select-Object -ExpandProperty Content
+Invoke-WebRequest -Uri http://127.0.0.1:<PORT>/products -UseBasicParsing | Select-Object -ExpandProperty Content
 
 # Orders — succeeds with NO token (Phase 1 weakness)
-Invoke-WebRequest -Uri http://127.0.0.1:<PORT>/orders -Method POST -ContentType "application/json" -Body '{"productId": 1, "quantity": 2}' | Select-Object -ExpandProperty Content
+Invoke-WebRequest -Uri http://127.0.0.1:<PORT>/orders -Method POST -ContentType "application/json" -Body '{"productId": 1, "quantity": 2}' -UseBasicParsing | Select-Object -ExpandProperty Content
 ```
 
-> ⚠️ Notice `"consumer": "anonymous"` — anyone can place an order. This is the gap Kong fixes.
+> ⚠️ Notice `"consumer": "anonymous"` — anyone can place an order with zero authentication. This is the gap Kong fixes in Phase 2.
 
 ---
 
 ## Phase 2 — Kong Migration
 
-### 1. Add Helm repos
+### 1. Add Kong Helm repo
 ```powershell
 helm repo add kong https://charts.konghq.com
 helm repo update
@@ -156,10 +189,12 @@ minikube service kong-kong-proxy -n kong --url
 
 ### 5. Test JWT protection
 ```powershell
-# Should return 401 — no token
-Invoke-WebRequest -Uri http://127.0.0.1:<PORT>/orders -Method POST -ContentType "application/json" -Body '{"productId": 1, "quantity": 2}'
+# Should return 401 — Kong blocks unauthenticated requests
+Invoke-WebRequest -Uri http://127.0.0.1:<PORT>/orders -Method POST -ContentType "application/json" -Body '{"productId": 1, "quantity": 2}' -UseBasicParsing | Select-Object -ExpandProperty Content
+```
 
-# Generate JWT token
+### 6. Generate JWT token and test authenticated access
+```powershell
 $header = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes('{"alg":"HS256","typ":"JWT"}')).TrimEnd('=').Replace('+','-').Replace('/','_')
 $expiry = [int][double]::Parse((Get-Date -UFormat %s)) + 3600
 $payload = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes("{`"iss`":`"test-user-key`",`"exp`":$expiry}")).TrimEnd('=').Replace('+','-').Replace('/','_')
@@ -169,8 +204,14 @@ $hmac.Key = $secret
 $signature = [Convert]::ToBase64String($hmac.ComputeHash([System.Text.Encoding]::UTF8.GetBytes("$header.$payload"))).TrimEnd('=').Replace('+','-').Replace('/','_')
 $JWT = "$header.$payload.$signature"
 
-# Should return 201 with consumer identity
-Invoke-WebRequest -Uri http://127.0.0.1:<PORT>/orders -Method POST -ContentType "application/json" -Headers @{"Authorization" = "Bearer $JWT"} -Body '{"productId": 1, "quantity": 2}' | Select-Object -ExpandProperty Content
+# Should return 201 with consumer identity injected by Kong
+Invoke-WebRequest -Uri http://127.0.0.1:<PORT>/orders -Method POST -ContentType "application/json" -Headers @{"Authorization" = "Bearer $JWT"} -Body '{"productId": 1, "quantity": 2}' -UseBasicParsing | Select-Object -ExpandProperty Content
+```
+
+### 7. Test rate limiting
+```powershell
+# Triggers 429 after 30 requests
+1..35 | ForEach-Object { try { $r = Invoke-WebRequest -Uri http://127.0.0.1:<PORT>/products -UseBasicParsing; "Request $_ : $($r.StatusCode)" } catch { "Request $_ : $($_.Exception.Response.StatusCode.value__)" } }
 ```
 
 ---
@@ -212,17 +253,57 @@ Login: `admin` / `admin123`
 
 ---
 
+## Phase 4 — Two-Tier Gateway: NGINX as Edge Proxy in Front of Kong
+
+### What changes
+Only the NGINX upstream target changes — from pointing to `mini-api` directly to pointing to `kong-kong-proxy` instead. Kong remains unchanged.
+```nginx
+# Before (Phase 1)
+upstream mini_api {
+  server mini-api.mini-app-nginx-kong.svc.cluster.local:80;
+}
+
+# After (Phase 4)
+upstream kong_gateway {
+  server kong-kong-proxy.kong.svc.cluster.local:80;
+}
+```
+
+### Apply the update
+```powershell
+kubectl apply -f k8s/02-nginx.yaml
+kubectl rollout restart deployment/nginx-gateway -n mini-app-nginx-kong
+```
+
+### Test the full two-tier flow
+```powershell
+minikube service nginx-gateway -n mini-app-nginx-kong --url
+```
+```powershell
+# Health — NGINX → Kong → mini-api
+Invoke-WebRequest -Uri http://127.0.0.1:<PORT>/health -UseBasicParsing | Select-Object -ExpandProperty Content
+
+# Orders without token — NGINX → Kong → 401 (Kong blocks it)
+Invoke-WebRequest -Uri http://127.0.0.1:<PORT>/orders -Method POST -ContentType "application/json" -Body '{"productId": 1, "quantity": 2}' -UseBasicParsing | Select-Object -ExpandProperty Content
+
+# Orders with token — NGINX → Kong → mini-api → 201
+Invoke-WebRequest -Uri http://127.0.0.1:<PORT>/orders -Method POST -ContentType "application/json" -Headers @{"Authorization" = "Bearer $JWT"} -Body '{"productId": 1, "quantity": 2}' -UseBasicParsing | Select-Object -ExpandProperty Content
+```
+
+---
+
 ## NGINX vs Kong Comparison
 
-| Feature | Phase 1 NGINX | Phase 2 Kong |
-|---------|--------------|--------------|
-| Reverse proxy | ✅ | ✅ |
-| Rate limiting | ⚠️ Basic IP only | ✅ Per-consumer, per-route |
-| JWT Authentication | ❌ | ✅ |
-| Consumer identity | ❌ Always anonymous | ✅ Injected per request |
-| Metrics/Observability | ❌ Access logs only | ✅ Prometheus + Grafana |
-| Config changes | ❌ Requires pod restart | ✅ Dynamic via Admin API |
-| Plugin ecosystem | ❌ | ✅ 60+ plugins |
+| Feature | Phase 1 NGINX | Phase 2 Kong | Phase 4 Two-Tier |
+|---------|--------------|--------------|-----------------|
+| Reverse proxy | ✅ | ✅ | ✅ Both layers |
+| Rate limiting | ⚠️ Basic IP only | ✅ Per-consumer, per-route | ✅ Kong handles it |
+| JWT Authentication | ❌ | ✅ | ✅ Kong handles it |
+| Consumer identity | ❌ Always anonymous | ✅ Injected per request | ✅ Injected per request |
+| Metrics/Observability | ❌ Access logs only | ✅ Prometheus + Grafana | ✅ Prometheus + Grafana |
+| Edge connection handling | ✅ | ❌ | ✅ NGINX handles it |
+| Config changes | ❌ Requires pod restart | ✅ Dynamic via Admin API | ✅ Dynamic via Admin API |
+| Plugin ecosystem | ❌ | ✅ 60+ plugins | ✅ 60+ plugins |
 
 ---
 
@@ -231,6 +312,7 @@ Login: `admin` / `admin123`
 | This Lab | AWS Production |
 |----------|---------------|
 | minikube | Amazon EKS |
+| NGINX (Phase 4) | AWS ALB — SSL termination, DDoS mitigation |
 | minikube service tunnel | AWS ALB + ACM certificate |
 | Kong DB-less mode | Kong Hybrid mode (CP + DP) |
 | kubectl port-forward Admin API | VPN → bastion → port-forward |
